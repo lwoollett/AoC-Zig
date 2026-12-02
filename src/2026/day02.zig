@@ -4,44 +4,49 @@ const data = @embedFile("data/day02.txt");
 
 // Waypoints cycle r,o,y,g,b,v (indices 0..5). The robot starts at a red
 // waypoint (position 0). Each instruction char is a color: travel to the next
-// waypoint of that color, i.e. d steps where d = (idx - p) mod 6, except d = 6
-// when the robot is already at that color. The total distance equals the final
-// position, so simulating positions is all that's needed.
+// waypoint of that color. The total distance equals the final position, so
+// simulating positions is all that's needed.
 fn run(program: []const u8) u64 {
     var p: u64 = 0;
-    for (program) |c| p += stepLen(colorIdx(c), @intCast(p % 6));
+    for (program) |c| {
+        const i: u6 = @intCast(p % 6);
+        p += stepLen(colorIdx(c), i);
+    }
     return p;
 }
 
-// Part 2: rearrange the program so every instruction is the one that travels
-// the furthest from the current position. Colors give distinct distances from
-// any position, so the greedy pick is unique: max d over colors still in stock.
+// Part 2: rearrange the program so each instruction is the one that travels
+// the furthest from the current position. From a waypoint of color i the
+// colors in decreasing distance are i (6), i-1 (5), ..., i-5 (1) mod 6 — all
+// distances are distinct, so the first stocked color in that order is the pick.
 fn runGreedy(program: []const u8) u64 {
     var counts: [6]u32 = @splat(0);
     for (program) |c| counts[colorIdx(c)] += 1;
 
     var p: u64 = 0;
     var left: usize = program.len;
-    while (left > 0) {
-        const i: u32 = @intCast(p % 6);
-        var best: u6 = 0;
-        var best_d: u64 = 0;
-        for (counts, 0..) |n, c| {
-            if (n == 0) continue;
-            const d = stepLen(@intCast(c), i);
-            if (d > best_d) {
-                best_d = d;
-                best = @intCast(c);
-            }
+    while (left > 0) : (left -= 1) {
+        const i: u6 = @intCast(p % 6);
+        for (prefer[i]) |c| {
+            if (counts[c] == 0) continue;
+            counts[c] -= 1;
+            p += stepLen(c, i);
+            break;
         }
-        counts[best] -= 1;
-        p += best_d;
-        left -= 1;
     }
     return p;
 }
 
-fn colorIdx(c: u8) u8 {
+// Preference order from a waypoint of color i, by decreasing travel distance.
+const prefer: [6][6]u6 = blk: {
+    var t: [6][6]u6 = undefined;
+    for (0..6) |i| {
+        for (0..6) |k| t[i][k] = @intCast((i + 6 - k) % 6);
+    }
+    break :blk t;
+};
+
+fn colorIdx(c: u8) u6 {
     return switch (c) {
         'r' => 0,
         'o' => 1,
@@ -53,47 +58,39 @@ fn colorIdx(c: u8) u8 {
     };
 }
 
-// Distance from a waypoint of color i to the next waypoint of color c.
-fn stepLen(c: u32, i: u32) u64 {
-    const d = (c + 6 - i) % 6;
+// Distance from a waypoint of color i to the next waypoint of color c:
+// (c - i) mod 6, except 6 when the robot is already at that color.
+fn stepLen(c: u6, i: u6) u64 {
+    const d = (@as(u32, c) + 6 - i) % 6;
     return if (d == 0) 6 else d;
 }
 
 pub fn main() !void {
-    // examples from the puzzle
+    const input = std.mem.trim(u8, data, " \n\r\t");
+    print("part 1: {d}\n", .{run(input)});
+    print("part 2: {d}\n", .{runGreedy(input)});
+    print("instructions: {d}\n", .{input.len});
+}
+
+test "day 2 examples" {
     const examples = [_]struct { prog: []const u8, want: u64 }{
         .{ .prog = "obbvb", .want = 16 },
         .{ .prog = "roygbv", .want = 11 },
         .{ .prog = "vbgyor", .want = 30 },
         .{ .prog = "vvvvvv", .want = 35 },
     };
-    for (examples) |e| {
-        const got = run(e.prog);
-        if (got != e.want) {
-            print("example {s}: got {d}, want {d}\n", .{ e.prog, got, e.want });
-            return error.ExampleFailed;
-        }
-    }
+    for (examples) |e| try std.testing.expectEqual(e.want, run(e.prog));
+}
 
-    // part 2 examples (groovyyoyo/roygbv x3 state only the distance)
-    const greedy_examples = [_]struct { prog: []const u8, want: u64 }{
+test "day 2 greedy examples" {
+    // groovyyoyo/roygbv x3 state only the distance, not the arrangement
+    const examples = [_]struct { prog: []const u8, want: u64 }{
         .{ .prog = "rybryb", .want = 32 },
         .{ .prog = "vrvbvg", .want = 33 },
         .{ .prog = "groovyyoyo", .want = 55 },
         .{ .prog = "roygbvroygbvroygbv", .want = 103 },
     };
-    for (greedy_examples) |e| {
-        const got = runGreedy(e.prog);
-        if (got != e.want) {
-            print("greedy example {s}: got {d}, want {d}\n", .{ e.prog, got, e.want });
-            return error.ExampleFailed;
-        }
-    }
-
-    const input = std.mem.trim(u8, data, " \n\r\t");
-    print("part 1: {d}\n", .{run(input)});
-    print("part 2: {d}\n", .{runGreedy(input)});
-    print("instructions: {d}\n", .{input.len});
+    for (examples) |e| try std.testing.expectEqual(e.want, runGreedy(e.prog));
 }
 
 // Useful stdlib functions
