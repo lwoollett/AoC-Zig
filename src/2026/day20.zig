@@ -1,9 +1,5 @@
 const std = @import("std");
 
-const util = @import("util");
-const gpa = util.gpa;
-
-
 const data = @embedFile("data/day20.txt");
 
 pub fn main() !void {}
