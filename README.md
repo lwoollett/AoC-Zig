@@ -41,7 +41,10 @@ answer against the manifests.
 | 2023 | 0.90s |
 | 2024 | 0.89s |
 | 2025 | 0.27s |
+| 2026 | 0.02s |
 | **all** | **8.6s** |
+
+The 2026 row grows through December — it covers the days solved so far.
 
 ## Everyday commands
 

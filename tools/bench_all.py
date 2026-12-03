@@ -15,8 +15,9 @@ import time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + "/..")
 
 # expected answers
+LAST_YEAR = 2026  # keep in sync with build.zig
 expected = {}  # (year, day) -> {part: answer}
-for y in range(2015, 2026):
+for y in range(2015, LAST_YEAR + 1):
     try:
         with open(f"tools/aoc-mcp/answers_{y}.txt") as f:
             for line in f:
@@ -36,7 +37,7 @@ subprocess.run(["zig", "build", "install_all", "-Doptimize=ReleaseSafe"], check=
 
 times = {}
 fails = []
-for y in range(2015, 2026):
+for y in range(2015, LAST_YEAR + 1):
     for d in range(1, 26):
         exp = expected.get((y, d), {})
         best, out = float("inf"), ""
@@ -66,7 +67,7 @@ for y in range(2015, 2026):
             elif m.group(1) != ans:
                 fails.append((y, d, f"P{part}", f"got {m.group(1)} want {ans}"))
 
-YEARS = list(range(2015, 2026))
+YEARS = list(range(2015, LAST_YEAR + 1))
 
 
 def fmt(t):
