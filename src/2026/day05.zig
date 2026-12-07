@@ -203,8 +203,8 @@ test "day 5 example" {
     var vals: [MAX_VALUES]u64 = undefined;
     const n = reachable(ops[0..nops], 3, &vals);
     const want = [_]u64{
-        0,   1,   2,   4,   5,   8,   9,   11,  13,  36,
-        40,  49,  81,  89,  99,  119, 121, 143, 729, 819,
+        0,   1,   2,  4,  5,  8,   9,   11,  13,  36,
+        40,  49,  81, 89, 99, 119, 121, 143, 729, 819,
         891, 999,
     };
     try std.testing.expectEqual(want.len, n);
