@@ -200,9 +200,10 @@ pub fn main() !void {
 
 const MAX_ROBOTS = 16;
 const MAX_BOX_CELLS = 2048; // largest input component: 1151 free cells
-const MAX_SMALL_CELLS = 64; // components in regions with more than MAX_BFS_ROBOTS robots
-const MAX_GROUPS = (MAX_ROBOTS + 3) / 4;
-const MAX_BFS_ROBOTS = 5; // plain product BFS up to here, A* with exact group heuristics beyond
+const MAX_GROUPS = MAX_ROBOTS; // worst case: every robot its own group
+const GROUP_CAP = 64 * 1024; // max per-group product (backward BFS table size)
+const FLAT_CAP = 64 * 1024 * 1024; // max full-product size for the flat g-best array
+const INF32: u32 = std.math.maxInt(u32);
 
 fn solve2(alloc: std.mem.Allocator, text: []const u8, verbose: bool) !u64 {
     var grid: [MAX_H][MAX_W]u8 = undefined;
@@ -385,72 +386,15 @@ fn regionBroadcastMin(
         goal_state |= @as(u64, shel_idx[i]) << shift[i];
     }
 
-    if (nr <= MAX_BFS_ROBOTS) {
-        // Plain BFS over the product state (small enough in these regions).
-        var visited = std.AutoHashMap(u64, void).init(alloc);
-        defer visited.deinit();
-        var queue: std.ArrayList(u64) = .empty;
-        defer queue.deinit(alloc);
-        try visited.put(start_state, {});
-        try queue.append(alloc, start_state);
-        var head: usize = 0;
-        var depth: u64 = 0;
-        while (head < queue.items.len) {
-            const level = queue.items.len - head;
-            for (0..level) |_| {
-                const st = queue.items[head];
-                head += 1;
-                if (st == goal_state) {
-                    if (verbose) {
-                        print("region {d}: {d} robots, broadcast {d} (bfs, {d} states)\n", .{ region, nr, depth, visited.count() });
-                    }
-                    return depth;
-                }
-                for (0..4) |dir| {
-                    var s: u64 = 0;
-                    for (0..nr) |i| {
-                        const p = (st >> shift[i]) & mask[i];
-                        s |= @as(u64, trans[i][dir][@intCast(p)]) << shift[i];
-                    }
-                    if (!visited.contains(s)) {
-                        try visited.put(s, {});
-                        try queue.append(alloc, s);
-                    }
-                }
-            }
-            depth += 1;
-        }
-        return error.NoSolution;
-    }
-
-    // Many robots: A* over the product with an exact heuristic. Groups of four
-    // consecutive robots get a backward BFS from their sub-goal, giving the
-    // exact remaining word length for that group; the max over groups is an
-    // admissible, consistent estimate of the remaining word length.
-    std.debug.assert(nc[box_comp[0]] <= MAX_SMALL_CELLS);
-    var predcnt: [MAX_ROBOTS][4][MAX_SMALL_CELLS]u8 = undefined;
-    var predv: [MAX_ROBOTS][4][MAX_SMALL_CELLS][2]u16 = undefined;
-    var gshift: [MAX_ROBOTS]u5 = undefined;
-    var gmask: [MAX_ROBOTS]u32 = undefined;
-    var grp: [MAX_ROBOTS]u8 = undefined;
-    var ngroups: usize = 0;
-    {
-        var run: usize = 0;
-        var curg: usize = 0;
-        for (0..nr) |i| {
-            std.debug.assert(nc[box_comp[i]] <= MAX_SMALL_CELLS);
-            grp[i] = @intCast(i / 4);
-            if (grp[i] != curg) {
-                curg = grp[i];
-                run = 0;
-            }
-            gshift[i] = @intCast(run);
-            gmask[i] = (@as(u32, 1) << @intCast(bits[i])) - 1;
-            run += bits[i];
-            std.debug.assert(run <= 30);
-            ngroups = grp[i] + 1;
-        }
-    }
+    // A* over the product state with an exact group heuristic. Robots are
+    // partitioned into consecutive groups (up to four robots, group product
+    // capped) whose backward BFS gives the exact remaining word length for
+    // that subset; the max over groups is an admissible, consistent estimate
+    // of the remaining word length. All distance tables are flat
+    // mixed-radix-indexed arrays (component-local cell index per robot) —
+    // no hashing, no per-node allocation.
+    var predcnt: [MAX_ROBOTS][4][MAX_BOX_CELLS]u8 = undefined;
+    var predv: [MAX_ROBOTS][4][MAX_BOX_CELLS][2]u16 = undefined;
     // Predecessors: p moves into q (p = q - step, if that cell is in the
     // component), or p = q when q + step is blocked. At most two each.
     for (0..nr) |i| {
@@ -484,71 +428,125 @@ fn regionBroadcastMin(
         }
     }
 
-    var bdist: [MAX_GROUPS]std.AutoHashMap(u32, u32) = undefined;
-    for (&bdist) |*m| m.* = std.AutoHashMap(u32, u32).init(alloc);
-    defer for (&bdist) |*m| m.deinit();
+    // Group partition: consecutive robots while <= 4 per group and the group
+    // product stays under GROUP_CAP (keeps the backward BFS tiny). A single
+    // robot always fits (components are <= MAX_BOX_CELLS <= GROUP_CAP).
+    var gbase: [MAX_GROUPS]usize = undefined;
+    var gsize: [MAX_GROUPS]u8 = undefined;
+    var gstride: [MAX_ROBOTS]u32 = undefined;
+    var gprod: [MAX_GROUPS]u64 = undefined;
+    var ngroups: usize = 0;
+    {
+        var i: usize = 0;
+        while (i < nr) {
+            const base = i;
+            var prod: u64 = 1;
+            while (i < nr and i - base < 4) {
+                const p2 = prod * nc[box_comp[i]];
+                if (p2 > GROUP_CAP) break;
+                prod = p2;
+                i += 1;
+            }
+            gbase[ngroups] = base;
+            gsize[ngroups] = @intCast(i - base);
+            var s: u64 = 1;
+            for (base..i) |ii| {
+                gstride[ii] = @intCast(s);
+                s *= nc[box_comp[ii]];
+            }
+            gprod[ngroups] = s;
+            ngroups += 1;
+        }
+    }
+
+    // Backward BFS per group: exact word length from every sub-state of the
+    // group's robots to their goals, stored in a flat array.
+    var bdist: [MAX_GROUPS][]u32 = undefined;
+    defer for (0..ngroups) |g| alloc.free(bdist[g]);
     for (0..ngroups) |g| {
-        const base = g * 4;
-        const m = @min(4, nr - base);
+        const base = gbase[g];
+        const m: usize = gsize[g];
+        const size: usize = @intCast(gprod[g]);
+        bdist[g] = try alloc.alloc(u32, size);
+        @memset(bdist[g], INF32);
+        const bq = try alloc.alloc(u32, size);
+        defer alloc.free(bq);
         var ggoal: u32 = 0;
-        for (base..base + m) |i| ggoal |= @as(u32, shel_idx[i]) << gshift[i];
-        var bq: std.ArrayList(u32) = .empty;
-        defer bq.deinit(alloc);
-        try bdist[g].put(ggoal, 0);
-        try bq.append(alloc, ggoal);
+        for (base..base + m) |i| ggoal += @as(u32, shel_idx[i]) * gstride[i];
+        bdist[g][ggoal] = 0;
+        bq[0] = ggoal;
         var bh: usize = 0;
-        while (bh < bq.items.len) {
-            const t = bq.items[bh];
+        var bt: usize = 1;
+        while (bh < bt) {
+            const t = bq[bh];
             bh += 1;
-            const d = (bdist[g].get(t) orelse unreachable) + 1;
+            const d = bdist[g][t] + 1;
+            var ps: [4]u16 = undefined;
+            var tmp: u32 = t;
+            for (base..base + m) |i| {
+                ps[i - base] = @intCast(tmp % nc[box_comp[i]]);
+                tmp /= nc[box_comp[i]];
+            }
             for (0..4) |dir| {
-                var opts: [4][2]u16 = undefined;
-                var nopt: [4]u8 = undefined;
-                for (0..m) |j| {
-                    const i = base + j;
-                    const p: u32 = (t >> gshift[i]) & gmask[i];
-                    nopt[j] = predcnt[i][dir][@intCast(p)];
-                    opts[j][0] = predv[i][dir][@intCast(p)][0];
-                    opts[j][1] = predv[i][dir][@intCast(p)][1];
-                }
+                const total: usize = @as(usize, 1) << @as(u6, @intCast(m));
                 var combo: usize = 0;
-                while (combo < (@as(usize, 1) << @intCast(m))) : (combo += 1) {
-                    var ns_: u32 = 0;
+                while (combo < total) : (combo += 1) {
+                    var nflat: u32 = 0;
                     var ok = true;
                     for (0..m) |j| {
+                        const i = base + j;
                         const bit = (combo >> @as(u6, @intCast(j))) & 1;
-                        if (bit >= nopt[j]) {
+                        const cnt = predcnt[i][dir][ps[j]];
+                        if (bit >= cnt) {
                             ok = false;
                             break;
                         }
-                        const i = base + j;
-                        ns_ |= @as(u32, opts[j][bit]) << gshift[i];
+                        const np = predv[i][dir][ps[j]][bit];
+                        nflat += @as(u32, np) * gstride[i];
                     }
-                    if (ok and !bdist[g].contains(ns_)) {
-                        try bdist[g].put(ns_, d);
-                        try bq.append(alloc, ns_);
+                    if (ok and bdist[g][nflat] == INF32) {
+                        bdist[g][nflat] = d;
+                        bq[bt] = nflat;
+                        bt += 1;
                     }
                 }
             }
         }
     }
 
-    const HEntry = struct { f: u64, g: u32, st: u64 };
-    var heap: std.ArrayList(HEntry) = .empty;
-    defer heap.deinit(alloc);
-    var gbest = std.AutoHashMap(u64, u32).init(alloc);
-    defer gbest.deinit();
+    // g-best: flat array over the full product when it fits, hash map otherwise
+    // (regions with many robots have an astronomically large product).
+    var stride: [MAX_ROBOTS]u64 = undefined;
+    var space: u64 = 1;
+    for (0..nr) |i| {
+        stride[i] = space;
+        space *= nc[box_comp[i]];
+    }
+    var gflat: ?[]u32 = null;
+    var ghash = std.AutoHashMap(u64, u32).init(alloc);
+    defer ghash.deinit();
+    if (space <= FLAT_CAP) {
+        gflat = try alloc.alloc(u32, @intCast(space));
+        @memset(gflat.?, INF32);
+    }
 
-    const Context = struct {
+    const Ctx = struct {
         nr: usize,
-        shift: *[MAX_ROBOTS]u6,
-        mask: *[MAX_ROBOTS]u64,
-        gshift: *[MAX_ROBOTS]u5,
-        gmask: *[MAX_ROBOTS]u32,
-        grp: *[MAX_ROBOTS]u8,
+        shift: *const [MAX_ROBOTS]u6,
+        mask: *const [MAX_ROBOTS]u64,
+        stride: *const [MAX_ROBOTS]u64,
+        trans: *const [MAX_ROBOTS][4][MAX_BOX_CELLS]u16,
+        gbase: *const [MAX_GROUPS]usize,
+        gsize: *const [MAX_GROUPS]u8,
+        gstride: *const [MAX_ROBOTS]u32,
         ngroups: usize,
-        bdist: *[MAX_GROUPS]std.AutoHashMap(u32, u32),
-        trans: *[MAX_ROBOTS][4][MAX_BOX_CELLS]u16,
+        bdist: *const [MAX_GROUPS][]u32,
+
+        fn flatIdx(self: @This(), st: u64) u64 {
+            var acc: u64 = 0;
+            for (0..self.nr) |i| acc += ((st >> self.shift[i]) & self.mask[i]) * self.stride[i];
+            return acc;
+        }
 
         fn step(self: @This(), st: u64, dir: usize) u64 {
             var s: u64 = 0;
@@ -562,85 +560,93 @@ fn regionBroadcastMin(
         fn hval(self: @This(), st: u64) ?u32 {
             var best: u32 = 0;
             for (0..self.ngroups) |g| {
-                const base = g * 4;
-                const m = @min(4, self.nr - base);
-                var sub: u32 = 0;
+                const base = self.gbase[g];
+                const m: usize = self.gsize[g];
+                var acc: u32 = 0;
                 for (base..base + m) |i| {
-                    sub |= @as(u32, @intCast((st >> self.shift[i]) & self.mask[i])) << self.gshift[i];
+                    acc += @as(u32, @intCast((st >> self.shift[i]) & self.mask[i])) * self.gstride[i];
                 }
-                const d = self.bdist[g].get(sub) orelse return null;
+                const d = self.bdist[g][acc];
+                if (d == INF32) return null;
                 if (d > best) best = d;
             }
             return best;
         }
     };
-    const ctx = Context{
+    const ctx = Ctx{
         .nr = nr,
         .shift = &shift,
         .mask = &mask,
-        .gshift = &gshift,
-        .gmask = &gmask,
-        .grp = &grp,
+        .stride = &stride,
+        .trans = &trans,
+        .gbase = &gbase,
+        .gsize = &gsize,
+        .gstride = &gstride,
         .ngroups = ngroups,
         .bdist = &bdist,
-        .trans = &trans,
     };
 
-    try gbest.put(start_state, 0);
-    try heap.append(alloc, .{ .f = ctx.hval(start_state) orelse return error.NoSolution, .g = 0, .st = start_state });
+    // Bucket priority queue (Dial): edge weights are 1 and h is consistent,
+    // so f = g + h is non-decreasing along pops — O(1) pushes, no sift.
+    const BE = struct { st: u64, g: u32 };
+    var buckets: std.ArrayList(std.ArrayList(BE)) = .empty;
+    defer {
+        for (buckets.items) |*bl| bl.deinit(alloc);
+        buckets.deinit(alloc);
+    }
     var expanded: usize = 0;
-    while (heap.items.len > 0) {
-        // pop min (f, then deeper g)
-        const e = heap.items[0];
-        heap.items[0] = heap.items[heap.items.len - 1];
-        heap.items.len -= 1;
-        var i: usize = 0;
-        while (true) {
-            const l = 2 * i + 1;
-            const r = 2 * i + 2;
-            var best = i;
-            if (l < heap.items.len) {
-                const better = heap.items[l].f < heap.items[best].f or
-                    (heap.items[l].f == heap.items[best].f and heap.items[l].g > heap.items[best].g);
-                if (better) best = l;
+
+    const h0 = ctx.hval(start_state) orelse return error.NoSolution;
+    if (gflat) |gf| {
+        gf[@intCast(ctx.flatIdx(start_state))] = 0;
+    } else {
+        try ghash.put(start_state, 0);
+    }
+    while (buckets.items.len <= h0) try buckets.append(alloc, .empty);
+    try buckets.items[h0].append(alloc, .{ .st = start_state, .g = 0 });
+
+    var fcur: u64 = 0;
+    while (fcur < buckets.items.len) {
+        while (buckets.items[@intCast(fcur)].items.len > 0) {
+            const bl = &buckets.items[@intCast(fcur)];
+            const e = bl.items[bl.items.len - 1];
+            bl.items.len -= 1;
+            if (e.st == goal_state) {
+                if (verbose) {
+                    print("region {d}: {d} robots, broadcast {d} (astar, {d} expanded)\n", .{ region, nr, e.g, expanded });
+                }
+                return e.g;
             }
-            if (r < heap.items.len) {
-                const better = heap.items[r].f < heap.items[best].f or
-                    (heap.items[r].f == heap.items[best].f and heap.items[r].g > heap.items[best].g);
-                if (better) best = r;
+            // stale entries (superseded by a better g) are skipped
+            if (gflat) |gf| {
+                if (e.g > gf[@intCast(ctx.flatIdx(e.st))]) continue;
+            } else if (e.g > ghash.get(e.st) orelse continue) {
+                continue;
             }
-            if (best == i) break;
-            std.mem.swap(HEntry, &heap.items[i], &heap.items[best]);
-            i = best;
-        }
-        if (e.st == goal_state) {
-            if (verbose) {
-                print("region {d}: {d} robots, broadcast {d} (astar, {d} expanded)\n", .{ region, nr, e.g, expanded });
-            }
-            return e.g;
-        }
-        if (e.g > gbest.get(e.st) orelse continue) continue;
-        expanded += 1;
-        for (0..4) |dir| {
-            const s = ctx.step(e.st, dir);
-            const ng = e.g + 1;
-            if (ng < gbest.get(s) orelse std.math.maxInt(u32)) {
-                try gbest.put(s, ng);
-                if (ctx.hval(s)) |hv| {
-                    // push with sift-up
-                    try heap.append(alloc, .{ .f = @as(u64, ng) + hv, .g = ng, .st = s });
-                    var j = heap.items.len - 1;
-                    while (j > 0) {
-                        const parent = (j - 1) / 2;
-                        const better = heap.items[j].f < heap.items[parent].f or
-                            (heap.items[j].f == heap.items[parent].f and heap.items[j].g > heap.items[parent].g);
-                        if (!better) break;
-                        std.mem.swap(HEntry, &heap.items[j], &heap.items[parent]);
-                        j = parent;
+            expanded += 1;
+            for (0..4) |dir| {
+                const s = ctx.step(e.st, dir);
+                const ng = e.g + 1;
+                const sidx = ctx.flatIdx(s);
+                const better = if (gflat) |gf|
+                    ng < gf[@intCast(sidx)]
+                else
+                    ng < (ghash.get(s) orelse std.math.maxInt(u32));
+                if (better) {
+                    if (gflat) |gf| {
+                        gf[@intCast(sidx)] = ng;
+                    } else {
+                        try ghash.put(s, ng);
+                    }
+                    if (ctx.hval(s)) |hv| {
+                        const f = @as(u64, ng) + hv;
+                        while (buckets.items.len <= f) try buckets.append(alloc, .empty);
+                        try buckets.items[@intCast(f)].append(alloc, .{ .st = s, .g = ng });
                     }
                 }
             }
         }
+        fcur += 1;
     }
     return error.NoSolution;
 }
